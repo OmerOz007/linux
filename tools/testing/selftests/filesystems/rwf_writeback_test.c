@@ -144,7 +144,7 @@ FIXTURE_TEARDOWN(rwf_writeback)
 
 TEST_F(rwf_writeback, buffered_write_and_readback)
 {
-	size_t large_len = 256 * 1024;
+	size_t large_len = 5 * 1024 * 1024 + 137;
 	size_t unaligned_off = self->page_size + 13;
 	size_t unaligned_len = self->page_size * 2 + 37;
 	unsigned char *wbuf, *rbuf;
