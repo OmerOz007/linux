@@ -4392,8 +4392,11 @@ ssize_t generic_perform_write(struct kiocb *iocb, struct iov_iter *i)
 	struct address_space *mapping = file->f_mapping;
 	const struct address_space_operations *a_ops = mapping->a_ops;
 	size_t chunk = mapping_max_folio_size(mapping);
+	struct filemap_wb_kick wb_kick;
 	long status = 0;
 	ssize_t written = 0;
+
+	filemap_wb_kick_init(&wb_kick, iocb);
 
 	do {
 		struct folio *folio;
@@ -4479,11 +4482,13 @@ retry:
 		} else {
 			pos += status;
 			written += status;
+			filemap_wb_kick_add(&wb_kick, mapping, status);
 		}
 	} while (iov_iter_count(i));
 
 	if (!written)
 		return status;
+	filemap_wb_kick_finish(&wb_kick, iocb);
 	iocb->ki_pos += written;
 	return written;
 }

@@ -2567,6 +2567,35 @@ static long wb_check_start_dontcache(struct bdi_writeback *wb)
 	return nr_pages;
 }
 
+static long wb_check_start_writeback(struct bdi_writeback *wb)
+{
+	long nr_pages;
+	long dirty;
+
+	if (!test_and_clear_bit(WB_start_writeback, &wb->state))
+		return 0;
+
+	nr_pages = atomic_long_xchg(&wb->writeback_pages, 0);
+	if (nr_pages <= 0)
+		return 0;
+
+	dirty = wb_stat_sum(wb, WB_RECLAIMABLE);
+	if (nr_pages > dirty)
+		nr_pages = dirty;
+	if (nr_pages > 0) {
+		struct wb_writeback_work work = {
+			.nr_pages	= nr_pages,
+			.sync_mode	= WB_SYNC_NONE,
+			.range_cyclic	= 1,
+			.reason		= WB_REASON_WRITEBACK,
+		};
+
+		nr_pages = wb_writeback(wb, &work);
+	}
+
+	return nr_pages;
+}
+
 /*
  * Retrieve work items and do the writeback they describe
  */
@@ -2591,6 +2620,11 @@ static long wb_do_writeback(struct bdi_writeback *wb)
 	 * Check for dontcache writeback request
 	 */
 	wrote += wb_check_start_dontcache(wb);
+
+	/*
+	 * Check for RWF_WRITEBACK early writeback request
+	 */
+	wrote += wb_check_start_writeback(wb);
 
 	/*
 	 * Check for periodic writeback, kupdated() style
@@ -2703,6 +2737,70 @@ void filemap_dontcache_kick_writeback(struct address_space *mapping)
 	}
 }
 EXPORT_SYMBOL_GPL(filemap_dontcache_kick_writeback);
+
+static void wb_add_writeback_pages(struct bdi_writeback *wb,
+				   unsigned long nr_pages)
+{
+	long cur = atomic_long_read(&wb->writeback_pages);
+	long next;
+
+	do {
+		if (nr_pages >= (unsigned long)(LONG_MAX - cur))
+			next = LONG_MAX;
+		else
+			next = cur + nr_pages;
+		if (next == cur) {
+			/*
+			 * Order the saturated credit observation before
+			 * testing WB_start_writeback, pairing with
+			 * test_and_clear_bit()/atomic_long_xchg() in
+			 * wb_check_start_writeback().
+			 */
+			smp_mb();
+			return;
+		}
+	} while (!atomic_long_try_cmpxchg(&wb->writeback_pages, &cur, next));
+}
+
+/**
+ * filemap_kick_writeback - kick flusher for IOCB_WRITEBACK writes
+ * @mapping:	address_space that was just written to
+ * @nr_pages:	number of pages to add to the early writeback budget
+ *
+ * Kick the writeback flusher thread to start best-effort asynchronous
+ * writeback for RWF_WRITEBACK writes without requesting cache eviction.
+ * Pending page credits are coalesced on the inode's wb, consumed once by the
+ * flusher, and bounded by actual dirty pages on the wb.
+ */
+void filemap_kick_writeback(struct address_space *mapping,
+			    unsigned long nr_pages)
+{
+	struct inode *inode = mapping->host;
+	struct bdi_writeback *wb;
+	struct wb_lock_cookie cookie = {};
+	bool need_wakeup = false;
+
+	if (!nr_pages)
+		return;
+
+	/* An inode which was never dirtied has no wb and nothing to flush. */
+	wb = unlocked_inode_to_wb_begin(inode, &cookie);
+	if (wb && wb_has_dirty_io(wb)) {
+		wb_add_writeback_pages(wb, nr_pages);
+		if (!test_bit(WB_start_writeback, &wb->state) &&
+		    !test_and_set_bit(WB_start_writeback, &wb->state)) {
+			wb_get(wb);
+			need_wakeup = true;
+		}
+	}
+	unlocked_inode_to_wb_end(inode, &cookie);
+
+	if (need_wakeup) {
+		wb_wakeup(wb);
+		wb_put(wb);
+	}
+}
+EXPORT_SYMBOL_GPL(filemap_kick_writeback);
 
 /*
  * Wakeup the flusher threads to start writeback of all currently dirty pages

@@ -375,4 +375,45 @@ void sb_clear_inode_writeback(struct inode *inode);
  */
 #define MIN_WRITEBACK_PAGES	(4096UL >> (PAGE_SHIFT - 10))
 
+struct filemap_wb_kick {
+	size_t pending_bytes;
+	bool active;
+};
+
+static inline void filemap_wb_kick_init(struct filemap_wb_kick *kick,
+					const struct kiocb *iocb)
+{
+	kick->pending_bytes = 0;
+	kick->active = !!(iocb->ki_flags & IOCB_WRITEBACK);
+}
+
+static inline void filemap_wb_kick_add(struct filemap_wb_kick *kick,
+				       struct address_space *mapping,
+				       size_t bytes)
+{
+	if (likely(!kick->active))
+		return;
+
+	kick->pending_bytes += bytes;
+	if (kick->pending_bytes >= (MIN_WRITEBACK_PAGES << PAGE_SHIFT)) {
+		unsigned long nr_pages = kick->pending_bytes >> PAGE_SHIFT;
+
+		filemap_kick_writeback(mapping, nr_pages);
+		kick->pending_bytes &= PAGE_SIZE - 1;
+	}
+}
+
+static inline void filemap_wb_kick_finish(struct filemap_wb_kick *kick,
+					  const struct kiocb *iocb)
+{
+	if (likely(!kick->active) || !kick->pending_bytes)
+		return;
+
+	if (!iocb_is_dsync(iocb))
+		filemap_kick_writeback(iocb->ki_filp->f_mapping,
+				       DIV_ROUND_UP(kick->pending_bytes,
+						    PAGE_SIZE));
+	kick->pending_bytes = 0;
+}
+
 #endif		/* WRITEBACK_H */

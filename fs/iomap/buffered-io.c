@@ -1198,7 +1198,8 @@ static bool iomap_write_end(struct iomap_iter *iter, size_t len, size_t copied,
 }
 
 static int iomap_write_iter(struct iomap_iter *iter, struct iov_iter *i,
-		const struct iomap_write_ops *write_ops)
+		const struct iomap_write_ops *write_ops,
+		struct filemap_wb_kick *wb_kick)
 {
 	int status = 0;
 	struct address_space *mapping = iter->inode->i_mapping;
@@ -1297,6 +1298,7 @@ retry:
 			}
 		} else {
 			iomap_iter_advance(iter, written);
+			filemap_wb_kick_add(wb_kick, mapping, written);
 		}
 	} while (iov_iter_count(i) && iomap_length(iter));
 
@@ -1315,6 +1317,7 @@ iomap_file_buffered_write(struct kiocb *iocb, struct iov_iter *i,
 		.flags		= IOMAP_WRITE,
 		.private	= private,
 	};
+	struct filemap_wb_kick wb_kick;
 	ssize_t ret;
 
 	/* Buffered atomic writes are not supported */
@@ -1326,11 +1329,14 @@ iomap_file_buffered_write(struct kiocb *iocb, struct iov_iter *i,
 	if (iocb->ki_flags & IOCB_DONTCACHE)
 		iter.flags |= IOMAP_DONTCACHE;
 
+	filemap_wb_kick_init(&wb_kick, iocb);
+
 	while ((ret = iomap_iter(&iter, next)) > 0)
-		iter.status = iomap_write_iter(&iter, i, write_ops);
+		iter.status = iomap_write_iter(&iter, i, write_ops, &wb_kick);
 
 	if (unlikely(iter.pos == iocb->ki_pos))
 		return ret;
+	filemap_wb_kick_finish(&wb_kick, iocb);
 	ret = iter.pos - iocb->ki_pos;
 	iocb->ki_pos = iter.pos;
 	return ret;
